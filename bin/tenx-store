@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# TenX record store CLI. Thin wrapper around store/tenx_store.py.
+# Run `tenx-store --help` for commands. The store location comes from TENX_STORE
+# (an absolute path or file:// URL), else ~/.local/share/tenx/store.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$here/../store/tenx_store.py" "$@"

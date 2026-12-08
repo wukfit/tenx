@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """TenX deterministic phase gate.
 
-Blocks entry to Investigate/Slice/Implement unless valid, digest-bound .tenx/
-records exist, and blocks PR/MR creation in TenX-managed repos without the full
-approval chain. Exit 2 = deny (stderr is shown to the model); exit 0 = allow.
+Blocks entry to Investigate/Slice/Implement unless valid, digest-bound records
+exist in the TenX record store, and blocks PR/MR creation in TenX-managed
+worktrees without the full approval chain. Exit 2 = deny (stderr is shown to the
+model); exit 0 = allow.
 
-Every check is per-issue: one single .tenx/<issue-id>/ directory must satisfy
-the whole prefix chain for the requested phase. Approvals never combine across
-issue directories.
+Every check is per-issue: the records of one issue, the worktree's current issue,
+must satisfy the whole prefix chain for the requested phase. Approvals never
+combine across issues.
+
+Records are read only through store/tenx_store.py. The gate fails closed: if the
+store cannot be reached, or a record fails its digest check, the gated action is
+denied.
 """
 
 from __future__ import annotations
 
-import glob
-import hashlib
+import fnmatch
 import json
 import os
 import re
-import subprocess
 import sys
 
 SKILL_RE = re.compile(r"skills/(investigate|slice|implement)/SKILL\.md")
@@ -31,12 +34,16 @@ VERDICT_PASS_RE = re.compile(r"^[ \t]*Verdict:[ \t]*PASS[ \t]*$", re.MULTILINE)
 # This hook governs the plugin it ships inside, and only that copy. The module
 # lives at <plugin_root>/hooks/tenx_gate.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STORE_DIR = os.path.join(PLUGIN_ROOT, "store")
+
+# Gated phase files mention the store CLI; that is how they are recognised.
+PHASE_FILE_MARKER = "tenx-store"
 
 NO_FABRICATION = (
-    "A denial is an instruction to run the owning phase, NEVER to create the missing "
-    "file yourself: an approval file is valid only when it quotes the user's literal "
-    "approving message and embeds the record file's current SHA-256; a review PASS is "
-    "valid only as an independent reviewer's verbatim output embedding the reviewed "
+    "A denial is an instruction to run the owning phase, NEVER to create or store the "
+    "missing record yourself: an approval record is valid only when it quotes the user's "
+    "literal approving message and embeds the approved record's current SHA-256; a review "
+    "PASS is valid only as an independent reviewer's verbatim output embedding the reviewed "
     "record's SHA-256 on a line reading exactly 'Verdict: PASS'. Fabricating either is "
     "the gravest TenX control violation."
 )
@@ -73,16 +80,8 @@ def read_text(path: str) -> str:
         return ""
 
 
-def sha256_of(path: str) -> str | None:
-    try:
-        with open(path, "rb") as handle:
-            return hashlib.sha256(handle.read()).hexdigest()
-    except OSError:
-        return None
-
-
 def is_tenx_phase_file(path: str) -> bool:
-    return os.path.isfile(path) and ".tenx/" in read_text(path)
+    return os.path.isfile(path) and PHASE_FILE_MARKER in read_text(path)
 
 
 def is_own_plugin_file(path: str) -> bool:
@@ -110,47 +109,48 @@ def gated_phase_from_path(path: str) -> str | None:
     return None
 
 
-def repo_root(path: str) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "-C", path, "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
-    except Exception:
-        pass
-    return path
+def load_store_module():
+    """Import this plugin's own store module. Any failure propagates: fail closed."""
+    if STORE_DIR not in sys.path:
+        sys.path.insert(0, STORE_DIR)
+    import tenx_store  # noqa: PLC0415 - imported only when a gated action needs it
+
+    return tenx_store
 
 
-def approval_valid(issue_dir: str, record: str, approval: str) -> bool:
-    """The approval must embed the record file's CURRENT sha256 — this binds the
+def record_text(store, issue: str, name: str) -> str:
+    record = store.get_record(issue, name)
+    return "" if record is None else record.data.decode("utf-8", errors="replace")
+
+
+def approval_valid(store, issue: str, record: str, approval: str) -> bool:
+    """The approval must embed the record's CURRENT sha256 — this binds the
     approval to exact content and forces record/approval separation."""
-    digest = sha256_of(os.path.join(issue_dir, record))
+    digest = store.record_digest(issue, record)
     if digest is None:
         return False
-    return digest in read_text(os.path.join(issue_dir, approval))
+    return digest in record_text(store, issue, approval)
 
 
-def understand_ok(issue_dir: str) -> bool:
-    return approval_valid(issue_dir, "understand.md", "understand.approval.md")
+def understand_ok(store, issue: str) -> bool:
+    return approval_valid(store, issue, "understand.md", "understand.approval.md")
 
 
-def investigate_ok(issue_dir: str) -> bool:
-    digest = sha256_of(os.path.join(issue_dir, "investigate.md"))
+def investigate_ok(store, issue: str) -> bool:
+    digest = store.record_digest(issue, "investigate.md")
     if digest is None:
         return False
-    for path in glob.glob(os.path.join(issue_dir, "review-investigate-*.md")):
-        text = read_text(path)
+    for info in store.list_records(issue):
+        if not fnmatch.fnmatchcase(info.name, "review-investigate-*.md"):
+            continue
+        text = record_text(store, issue, info.name)
         if VERDICT_PASS_RE.search(text) and digest in text:
             return True
     return False
 
 
-def slice_ok(issue_dir: str) -> bool:
-    return approval_valid(issue_dir, "slice.md", "slice.approval.md")
+def slice_ok(store, issue: str) -> bool:
+    return approval_valid(store, issue, "slice.md", "slice.approval.md")
 
 
 CHECKS = {
@@ -160,41 +160,44 @@ CHECKS = {
 }
 
 
-def issue_dirs(tenx: str) -> list[str]:
-    return sorted(d for d in glob.glob(os.path.join(tenx, "*")) if os.path.isdir(d))
+def missing_for(store, issue: str, required: list[str]) -> list[str]:
+    return [name for name in required if not CHECKS[name](store, issue)]
 
 
-def missing_for(issue_dir: str, required: list[str]) -> list[str]:
-    return [name for name in required if not CHECKS[name](issue_dir)]
+def legacy_hint(store) -> str:
+    """Point at an old .tenx/ directory that has not been imported yet."""
+    legacy = load_store_module().legacy_records_pending(store.location.worktree_path)
+    if legacy:
+        return (
+            " Old-style records exist at %s; they count only once imported with "
+            "`tenx-store import`." % legacy
+        )
+    return ""
 
 
-def active_issue(tenx: str) -> tuple[str | None, str | None]:
-    """Resolve the issue this session is working on.
+def active_issue(store) -> tuple[str | None, str | None]:
+    """Resolve the issue this worktree is working on.
 
-    The gate verifies ONE directory: the one named by .tenx/current. Without
-    that pointer there is no way to tell an approved past issue from the
+    The gate verifies ONE issue: the worktree's current issue in the store.
+    Without that pointer there is no way to tell an approved past issue from the
     unapproved new one, so a completed issue would silently unlock every later
-    phase. Returns (issue_dir, error_message).
+    phase. Returns (issue, error_message).
     """
-    pointer = os.path.join(tenx, "current")
-    if not os.path.isfile(pointer):
+    issue = store.get_current()
+    if issue is None:
         return None, (
-            "no .tenx/current pointer names the issue being worked on. The gate verifies "
-            "the records of exactly one issue; without the pointer, a previously completed "
-            "issue would unlock this phase. Route via tenx:index, which determines "
-            "<issue-id> and writes it to .tenx/current"
+            "no current issue is set for this worktree (`tenx-store current` is empty). "
+            "The gate verifies the records of exactly one issue; without the pointer, a "
+            "previously completed issue would unlock this phase. Route via tenx:index, which "
+            "determines <issue-id> and sets it with `tenx-store set-current`.%s"
+            % legacy_hint(store)
         )
-    name = read_text(pointer).strip()
-    if not name:
-        return None, ".tenx/current is empty; it must contain exactly one <issue-id>"
-    if os.sep in name or name in ("", ".", ".."):
-        return None, ".tenx/current must contain a bare <issue-id>, not a path (%r)" % name
-    issue_dir = os.path.join(tenx, name)
-    if not os.path.isdir(issue_dir):
+    if not store.issue_exists(issue):
         return None, (
-            ".tenx/current names %r but .tenx/%s/ does not exist" % (name, name)
+            "the current issue %r has no records in the store (%s)"
+            % (issue, store.describe())
         )
-    return issue_dir, None
+    return issue, None
 
 
 def deny(message: str) -> None:
@@ -234,48 +237,64 @@ def run(data: dict) -> int:
     if phase is None and not ship:
         return 0
 
-    root = repo_root(data.get("cwd") or os.getcwd())
-    tenx = os.path.join(root, ".tenx")
+    cwd = data.get("cwd") or os.getcwd()
+    tenx_store = load_store_module()
+    try:
+        return check(tenx_store.open_store(cwd), phase, ship)
+    except tenx_store.StoreError as exc:
+        deny(
+            "TenX gate (deterministic hook): the TenX record store could not be read (%s), so "
+            "the records for this %s could not be verified. Fix the store (see `tenx-store "
+            "info`, and TENX_STORE) and retry; never work around the gate."
+            % (exc, "PR/MR creation" if phase is None else "phase entry")
+        )
+    return 2  # unreachable: deny exits
+
+
+def check(store, phase: str | None, ship: bool) -> int:
+    where = "%s, worktree %s" % (store.describe(), store.location.worktree_path)
 
     if ship:
-        # Only gate shipping in repos where TenX is engaged.
-        if os.path.isdir(tenx):
-            issue_dir, error = active_issue(tenx)
-            if issue_dir is None:
+        # Only gate shipping in worktrees where TenX is engaged: a current issue is
+        # set, or old-style .tenx/ records sit in the worktree.
+        engaged = store.get_current() is not None or bool(legacy_hint(store))
+        if engaged:
+            issue, error = active_issue(store)
+            if issue is None:
                 deny(
-                    "TenX ship gate (deterministic hook): this repository has TenX records "
-                    "(.tenx/ exists at %s) but %s. If this PR is intentionally outside TenX, "
-                    "ask the user to confirm before shipping." % (root, error)
+                    "TenX ship gate (deterministic hook): this worktree is TenX-managed but %s. "
+                    "If this PR is intentionally outside TenX, ask the user to confirm before "
+                    "shipping." % error
                 )
-            missing = missing_for(issue_dir, ["understand", "investigate", "slice"])
+            missing = missing_for(store, issue, ["understand", "investigate", "slice"])
             if missing:
                 deny(
                     "TenX ship gate (deterministic hook): PR/MR creation for %s requires the "
-                    "full valid approval chain in that issue's own directory. Missing or "
-                    "invalid: %s. Approvals recorded under a different .tenx/<issue-id>/ never "
-                    "count. Complete the owning phases first. If this PR is intentionally "
-                    "outside TenX, ask the user to confirm before shipping."
-                    % (issue_dir, "; ".join(REQ[name] for name in missing))
+                    "full valid approval chain in that issue's own records (%s). Missing or "
+                    "invalid: %s. Approvals recorded under a different issue never count. "
+                    "Complete the owning phases first. If this PR is intentionally outside "
+                    "TenX, ask the user to confirm before shipping."
+                    % (issue, where, "; ".join(REQ[name] for name in missing))
                 )
         if phase is None:
             return 0
 
-    issue_dir, error = active_issue(tenx)
-    if issue_dir is None:
+    issue, error = active_issue(store)
+    if issue is None:
         deny(
-            "TenX gate (deterministic hook): cannot enter %s — %s. Records exist only as files "
-            "under .tenx/<issue-id>/ at the repository root (%s). Request detail is never a "
-            "record and never an approval. With no valid records the phase is Understand."
-            % (phase, error, root)
+            "TenX gate (deterministic hook): cannot enter %s — %s. Records exist only in the "
+            "TenX record store (%s), read and written with `tenx-store`. Request detail is "
+            "never a record and never an approval. With no valid records the phase is "
+            "Understand." % (phase, error, where)
         )
-    missing = missing_for(issue_dir, CHAIN[phase])
+    missing = missing_for(store, issue, CHAIN[phase])
     if missing:
         deny(
             "TenX gate (deterministic hook): cannot enter %s for %s — missing or invalid: %s. "
             "Records for one issue never satisfy the gate for another. Request detail is never "
             "a record and never an approval. Route via tenx:index; with no valid records the "
             "phase is Understand."
-            % (phase, issue_dir, "; ".join(REQ[name] for name in missing))
+            % (phase, issue, "; ".join(REQ[name] for name in missing))
         )
     return 0
 

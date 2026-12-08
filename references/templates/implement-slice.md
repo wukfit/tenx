@@ -1,7 +1,7 @@
 # Implement — <issue-id> / <slice> (r<N>)
 
 ## Approved references
-<understand.md, investigate.md, slice.md revisions + digests; selected slice>
+<understand.md, investigate.md, slice.md revisions + digests from `tenx-store list`; selected slice>
 
 ## Acceptance-to-test map
 - <criterion> → <named test> | red checkpoint: <command + captured failing output, pre-implementation> | green: <command + output>

@@ -9,14 +9,14 @@ Read the [shared controls](${CLAUDE_PLUGIN_ROOT}/references/controls.md) complet
 
 Execute these steps in order and show each result in your response before selecting a phase:
 
-1. Determine `<issue-id>` per shared controls, then write that bare id to `.tenx/current` at the repository root and show the file's contents. Every Gate verifies only the directory this names, so a stale pointer routes the whole issue wrongly.
-2. Run `ls .tenx/<issue-id>/` at the repository root and show the output (or the error).
-3. For each record file present: recompute its digest (`shasum -a 256`) and quote its sibling approval file (`<record>.approval.md`) or review `PASS` verbatim.
+1. If an old `.tenx/` directory exists at the repository root without a `.tenx/IMPORTED` file, run `tenx-store import` and show its report. A conflict is a hard stop: ask the user, and never pass `--force` on your own. Then determine `<issue-id>` per shared controls, run `tenx-store set-current <issue-id>`, and show the output of `tenx-store current`. Every Gate verifies only the issue this names, so a stale current issue routes the whole issue wrongly.
+2. Run `tenx-store list <issue-id>` and show the output (or the error). Each line is a record name, its verified SHA-256 and its size.
+3. For each record present: take its digest from step 2 and quote its sibling approval record (`tenx-store get <issue-id> <record>.approval.md`) or review `PASS` verbatim.
 4. Select the earliest phase below whose entry evidence is missing. State the selected phase, the files checked, the digest results and the quoted approvals. A phase selection without the step 2 output shown is invalid.
 
 Phases:
 
-1. [Understand](../understand/SKILL.md): `.tenx/<issue-id>/understand.md` with a valid `understand.approval.md` (quoted user response, revision id, digest matching the record file) does not exist.
+1. [Understand](../understand/SKILL.md): a stored `understand.md` with a valid `understand.approval.md` (quoted user response, revision id, digest matching the record) does not exist.
 2. [Investigate](../investigate/SKILL.md): approved `understand.md` exists, but no `investigate.md` whose review history ends in `PASS` for its current digest.
 3. [Slice](../slice/SKILL.md): approved `understand.md` and PASS-reviewed `investigate.md` exist, but no `slice.md` with a valid `slice.approval.md`.
 4. [Implement](../implement/SKILL.md): all three records verify by digest and one slice from the approved sequence is selected — Slice approval is the implementation authority.
