@@ -15,11 +15,15 @@ Choosing a backend: ``TENX_STORE`` (or ``--store``) is either an absolute path o
 ``file://`` URL. When unset, the store lives at ``$XDG_DATA_HOME/tenx/store``
 (default ``~/.local/share/tenx/store``), outside every worktree.
 
-Keys: records belong to a repository, keyed by its ``origin`` remote URL when it has
-one and otherwise by its shared git directory, so every worktree and clone of one
-repository sees the same records and deleting a worktree loses nothing. The current
-issue belongs to one worktree, so parallel sessions in different worktrees never
-switch each other's issue.
+Keys: records belong to a repository, keyed on first write by its ``origin`` remote
+URL when it has one and otherwise by its shared git directory, so every worktree and
+clone of one repository sees the same records and deleting a worktree loses nothing.
+The current issue belongs to one worktree, so parallel sessions in different
+worktrees never switch each other's issue. On first write both keys are pinned in
+small anchor files inside the git directory (``tenx-store-repo-key`` in the shared
+git dir, ``tenx-store-worktree-key`` in the worktree's own git dir). After that,
+renaming or re-pointing a remote, moving a worktree or renaming the checkout keeps
+the same keys. A worktree removed and re-added under the same name gets a new key.
 
 CLI exit codes: 0 success; 1 not found, claim held or import conflict; 2 bad
 usage or invalid name; 3 store unavailable or failed integrity check.
@@ -35,6 +39,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -51,9 +56,17 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-EVENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+# Always used with fullmatch: "$" alone would also accept a trailing newline.
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+EVENT_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+
+# Claim leases are bounded so expiry times stay finite and comparable.
+MAX_LEASE_SECONDS = 7 * 24 * 3600
+
+REPO_ANCHOR = "tenx-store-repo-key"
+IMPORTED_MARKER = "IMPORTED"
+WORKTREE_ANCHOR = "tenx-store-worktree-key"
 
 
 class StoreError(Exception):
@@ -70,6 +83,10 @@ class IntegrityError(StoreError):
 
 class InvalidName(StoreError, ValueError):
     """An issue, record, subtask or event name is not a bare, safe identifier."""
+
+
+class UsageError(ValueError):
+    """Bad input to the CLI or API, such as an out-of-range lease or unreadable file."""
 
 
 class ClaimHeld(StoreError):
@@ -96,7 +113,7 @@ def iso(epoch: float) -> str:
 
 
 def validate_id(kind: str, value: str) -> str:
-    if not isinstance(value, str) or not ID_RE.match(value):
+    if not isinstance(value, str) or not ID_RE.fullmatch(value):
         raise InvalidName(
             "%s must be a bare name of letters, digits, '.', '_' or '-' that starts "
             "with a letter or digit (got %r)" % (kind, value)
@@ -106,12 +123,67 @@ def validate_id(kind: str, value: str) -> str:
 
 @dataclass(frozen=True)
 class Location:
-    """Where a store call is made from: which repository, which worktree."""
+    """Where a store call is made from: which repository, which worktree.
+
+    ``worktree_key`` is None until the worktree's anchor is pinned: a worktree
+    that has never written to the store has no current issue. The anchor paths
+    are None outside a git repository, where keys come from the path alone.
+    """
 
     repo_key: str
     repo_identity: str
-    worktree_key: str
+    worktree_key: Optional[str]
     worktree_path: str
+    repo_anchor: Optional[str] = None
+    worktree_anchor: Optional[str] = None
+
+
+def _read_anchor(path: Optional[str]) -> Optional[str]:
+    if path is None:
+        return None
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            value = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StoreUnavailable("cannot read store anchor %s: %s" % (path, exc)) from exc
+    if not ID_RE.fullmatch(value):
+        raise IntegrityError("store anchor %s does not hold a valid key" % path)
+    return value
+
+
+def _pin_anchor(path: str, value: str) -> str:
+    """Write ``value`` to the anchor unless it exists; return what the anchor holds."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        pinned = _read_anchor(path)
+        if pinned is None:
+            raise StoreUnavailable("store anchor %s vanished while pinning" % path)
+        return pinned
+    except OSError as exc:
+        raise StoreUnavailable("cannot write store anchor %s: %s" % (path, exc)) from exc
+    try:
+        os.write(fd, (value + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+    return value
+
+
+def pin_location(location: Location) -> Location:
+    """Pin the repository and worktree keys in their anchors (first write only)."""
+    repo_key, worktree_key = location.repo_key, location.worktree_key
+    if location.repo_anchor is not None:
+        repo_key = _pin_anchor(location.repo_anchor, repo_key)
+    if location.worktree_anchor is not None:
+        worktree_key = _pin_anchor(location.worktree_anchor, worktree_key or uuid.uuid4().hex[:16])
+    if (repo_key, worktree_key) == (location.repo_key, location.worktree_key):
+        return location
+    return Location(
+        repo_key, location.repo_identity, worktree_key, location.worktree_path,
+        location.repo_anchor, location.worktree_anchor,
+    )
 
 
 @dataclass(frozen=True)
@@ -151,7 +223,7 @@ class Claim:
     @classmethod
     def from_dict(cls, data: Any) -> "Claim":
         try:
-            return cls(
+            claim = cls(
                 issue=str(data["issue"]),
                 subtask=str(data["subtask"]),
                 owner=str(data["owner"]),
@@ -159,21 +231,73 @@ class Claim:
                 expires_at=float(data["expires_at"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise IntegrityError("malformed claim: %r" % (exc,)) from exc
+            raise IntegrityError("malformed claim (%r); release it with --force" % (exc,)) from exc
+        if not (math.isfinite(claim.claimed_at) and math.isfinite(claim.expires_at)):
+            raise IntegrityError("claim has a non-finite time; release it with --force")
+        return claim
 
 
 # Returned by a claim transaction function to leave the stored claim as it is.
 UNCHANGED = object()
 
 
+def _check_lease(lease_seconds: Any) -> float:
+    try:
+        lease = float(lease_seconds)
+    except (TypeError, ValueError):
+        lease = float("nan")
+    if not (math.isfinite(lease) and 0 < lease <= MAX_LEASE_SECONDS):
+        raise UsageError(
+            "lease must be a number of seconds above 0 and at most %d (got %r)"
+            % (MAX_LEASE_SECONDS, lease_seconds)
+        )
+    return lease
+
+
+def _parse_claim(raw: bytes, issue: str, subtask: str) -> "Claim":
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise IntegrityError(
+            "claim %s/%s is not valid JSON; release it with --force" % (issue, subtask)
+        ) from exc
+    return Claim.from_dict(data)
+
+
+def _claim_bytes(claim: "Claim") -> bytes:
+    return (json.dumps(claim.to_dict(), sort_keys=True) + "\n").encode("utf-8")
+
+
 class Backend(abc.ABC):
-    """The store interface. Public methods validate; ``_`` methods do storage."""
+    """The store interface. Public methods validate; ``_`` methods do storage.
+
+    Contract for a backend:
+
+    - Its constructor takes ``(target, location, clock)``: the TENX_STORE value
+      (or path) it serves, a ``Location``, and a clock returning epoch seconds.
+      ``open_store`` builds it through ``BACKENDS[scheme]``.
+    - Storage failures raise ``StoreError`` subclasses only: ``StoreUnavailable``
+      when the store cannot be reached, ``IntegrityError`` for malformed data.
+      Gate callers deny on any ``StoreError``.
+    - It reads keys from ``self.location`` at call time; public write methods may
+      replace ``self.location`` when they pin its keys.
+    - ``_transact_claim`` must be atomic per (issue, subtask). It may call
+      ``decide`` more than once, for example on a transaction retry, so ``decide``
+      has no effects besides its return value.
+
+    Leases use ``clock``, the caller's clock. A multi-machine backend should use
+    the server's clock instead.
+    """
 
     scheme = ""
 
     def __init__(self, location: Location, clock: Callable[[], float] = time.time) -> None:
         self.location = location
         self.clock = clock
+
+    def _pin(self) -> None:
+        """Pin repository and worktree keys before the first write."""
+        self.location = pin_location(self.location)
 
     # -- records ------------------------------------------------------------
 
@@ -183,6 +307,7 @@ class Backend(abc.ABC):
         if not isinstance(data, bytes):
             raise TypeError("record data must be bytes")
         digest = sha256_hex(data)
+        self._pin()
         self._put_record(issue, name, data, digest)
         return digest
 
@@ -193,7 +318,7 @@ class Backend(abc.ABC):
         if stored is None:
             return None
         data, digest = stored
-        if not DIGEST_RE.match(digest) or sha256_hex(data) != digest:
+        if not DIGEST_RE.fullmatch(digest) or sha256_hex(data) != digest:
             raise IntegrityError(
                 "record %s/%s does not match its stored SHA-256; the store was changed "
                 "outside tenx-store" % (issue, name)
@@ -224,18 +349,22 @@ class Backend(abc.ABC):
     # -- current issue (per worktree) ---------------------------------------
 
     def get_current(self) -> Optional[str]:
+        if self.location.worktree_key is None:
+            return None  # this worktree never wrote to the store
         raw = self._get_current()
         if raw is None:
             return None
         value = raw.strip()
-        if not ID_RE.match(value):
+        if not ID_RE.fullmatch(value):
             raise IntegrityError(
                 "the current-issue pointer must hold one bare issue id, not %r" % value
             )
         return value
 
     def set_current(self, issue: str) -> None:
-        self._set_current(validate_id("issue id", issue))
+        validate_id("issue id", issue)
+        self._pin()
+        self._set_current(issue)
 
     # -- driver state --------------------------------------------------------
 
@@ -257,6 +386,7 @@ class Backend(abc.ABC):
         if not isinstance(state, dict):
             raise TypeError("driver state must be a JSON object")
         raw = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        self._pin()
         self._put_driver_state(issue, raw)
 
     # -- claims --------------------------------------------------------------
@@ -270,54 +400,56 @@ class Backend(abc.ABC):
         validate_id("issue id", issue)
         validate_id("subtask id", subtask)
         validate_id("owner", owner)
-        if not lease_seconds or lease_seconds <= 0:
-            raise ValueError("lease must be a positive number of seconds")
+        lease = _check_lease(lease_seconds)
 
-        def decide(current: Optional[dict]):
+        def decide(raw: Optional[bytes]):
             now = self.clock()
-            held = Claim.from_dict(current) if current is not None else None
-            if held is not None and held.owner != owner and not held.expired(now):
+            held = _parse_claim(raw, issue, subtask) if raw is not None else None
+            live = held is not None and not held.expired(now)
+            if live and held.owner != owner:
                 raise ClaimHeld(held)
-            claimed_at = held.claimed_at if held is not None and held.owner == owner and not held.expired(now) else now
-            claim = Claim(issue, subtask, owner, claimed_at, now + float(lease_seconds))
-            return claim.to_dict(), claim
+            claimed_at = held.claimed_at if live else now
+            claim = Claim(issue, subtask, owner, claimed_at, now + lease)
+            return _claim_bytes(claim), claim
 
+        self._pin()
         return self._transact_claim(issue, subtask, decide)
 
     def release(self, issue: str, subtask: str, owner: str, force: bool = False) -> bool:
         """Release a claim. Only its owner may, unless forced or expired.
 
-        Returns True when a claim was removed, False when there was none.
+        ``force`` removes any claim, even one too corrupt to read. Returns True
+        when a claim was removed, False when there was none.
         """
         validate_id("issue id", issue)
         validate_id("subtask id", subtask)
         validate_id("owner", owner)
 
-        def decide(current: Optional[dict]):
-            if current is None:
+        def decide(raw: Optional[bytes]):
+            if raw is None:
                 return UNCHANGED, False
-            held = Claim.from_dict(current)
-            if held.owner != owner and not force and not held.expired(self.clock()):
+            if force:
+                return None, True
+            held = _parse_claim(raw, issue, subtask)
+            if held.owner != owner and not held.expired(self.clock()):
                 raise ClaimHeld(held)
             return None, True
 
+        self._pin()
         return self._transact_claim(issue, subtask, decide)
 
     def get_claim(self, issue: str, subtask: str) -> Optional[Claim]:
-        """The stored claim, expired or not; check ``Claim.expired``."""
+        """The stored claim, expired or not; check ``Claim.expired``. Read-only."""
         validate_id("issue id", issue)
         validate_id("subtask id", subtask)
-        return self._transact_claim(
-            issue,
-            subtask,
-            lambda current: (UNCHANGED, Claim.from_dict(current) if current is not None else None),
-        )
+        raw = self._read_claim(issue, subtask)
+        return _parse_claim(raw, issue, subtask) if raw is not None else None
 
     # -- events --------------------------------------------------------------
 
     def append_event(self, issue: str, event_type: str, data: Any = None) -> dict:
         validate_id("issue id", issue)
-        if not isinstance(event_type, str) or not EVENT_TYPE_RE.match(event_type):
+        if not isinstance(event_type, str) or not EVENT_TYPE_RE.fullmatch(event_type):
             raise InvalidName("event type must match %s (got %r)" % (EVENT_TYPE_RE.pattern, event_type))
         event = {
             "id": uuid.uuid4().hex,
@@ -327,6 +459,7 @@ class Backend(abc.ABC):
             "data": data if data is not None else {},
         }
         line = json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
+        self._pin()
         self._append_event(issue, line.encode("utf-8"))
         return event
 
@@ -378,10 +511,15 @@ class Backend(abc.ABC):
 
     @abc.abstractmethod
     def _transact_claim(self, issue: str, subtask: str, decide: Callable) -> Any:
-        """Atomically read the claim dict (or None), call ``decide(current)``, and
-        store what it returns: a dict to write, None to delete, or UNCHANGED.
-        ``decide`` returns ``(new_value, result)``; return ``result``. If ``decide``
-        raises, store nothing and let the exception through."""
+        """Atomically read the claim's stored bytes (or None), call
+        ``decide(raw)``, and store what it returns: bytes to write, None to
+        delete, or UNCHANGED. ``decide`` returns ``(new_value, result)``; return
+        ``result``. If ``decide`` raises, store nothing and let the exception
+        through."""
+
+    @abc.abstractmethod
+    def _read_claim(self, issue: str, subtask: str) -> Optional[bytes]:
+        """The claim's stored bytes, or None. Never writes."""
 
     @abc.abstractmethod
     def _append_event(self, issue: str, line: bytes) -> None: ...
@@ -419,9 +557,20 @@ class FileBackend(Backend):
         if os.path.exists(root) and not os.path.isdir(root):
             raise StoreUnavailable("store root %s exists but is not a directory" % root)
         self.root = root
-        self.repo_dir = os.path.join(root, "repos", location.repo_key)
-        self.worktree_dir = os.path.join(self.repo_dir, "worktrees", location.worktree_key)
-        self.current_path = os.path.join(self.worktree_dir, "current")
+
+    @property
+    def repo_dir(self) -> str:
+        return os.path.join(self.root, "repos", self.location.repo_key)
+
+    @property
+    def worktree_dir(self) -> str:
+        if self.location.worktree_key is None:
+            raise StoreError("this worktree's key is not pinned yet")
+        return os.path.join(self.repo_dir, "worktrees", self.location.worktree_key)
+
+    @property
+    def current_path(self) -> str:
+        return os.path.join(self.worktree_dir, "current")
 
     def describe(self) -> str:
         return "file:%s" % self.root
@@ -492,8 +641,9 @@ class FileBackend(Backend):
             self._ensure_repo()
             issue_dir = self._issue_dir(issue)
             obj = os.path.join(issue_dir, "objects", digest)
-            if not os.path.exists(obj):
-                self._write_atomic(obj, data)
+            existing = self._read(obj)
+            if existing is None or sha256_hex(existing) != digest:
+                self._write_atomic(obj, data)  # new content, or repair of a corrupt copy
             self._write_atomic(os.path.join(issue_dir, "records", name), (digest + "\n").encode("ascii"))
 
     def _get_record(self, issue: str, name: str) -> Optional[tuple]:
@@ -502,7 +652,7 @@ class FileBackend(Backend):
             if pointer is None:
                 return None
             digest = pointer.decode("ascii", "replace").strip()
-            if not DIGEST_RE.match(digest):
+            if not DIGEST_RE.fullmatch(digest):
                 raise IntegrityError("record %s/%s has a malformed digest pointer" % (issue, name))
             data = self._read(os.path.join(self._issue_dir(issue), "objects", digest))
             if data is None:
@@ -514,7 +664,7 @@ class FileBackend(Backend):
             records = os.path.join(self._issue_dir(issue), "records")
             if not os.path.isdir(records):
                 return []
-            return [name for name in os.listdir(records) if ID_RE.match(name)]
+            return [name for name in os.listdir(records) if ID_RE.fullmatch(name)]
 
     def _list_issues(self) -> list:
         with self._io():
@@ -524,7 +674,7 @@ class FileBackend(Backend):
             return [
                 name
                 for name in os.listdir(issues)
-                if ID_RE.match(name) and os.path.isdir(os.path.join(issues, name))
+                if ID_RE.fullmatch(name) and os.path.isdir(os.path.join(issues, name))
             ]
 
     def _issue_exists(self, issue: str) -> bool:
@@ -554,25 +704,26 @@ class FileBackend(Backend):
             self._ensure_repo()
             self._write_atomic(os.path.join(self._issue_dir(issue), "driver.json"), raw)
 
+    def _claim_path(self, issue: str, subtask: str) -> str:
+        return os.path.join(self._issue_dir(issue), "claims", subtask + ".json")
+
     def _transact_claim(self, issue: str, subtask: str, decide: Callable) -> Any:
         with self._io():
             self._ensure_repo()
-            path = os.path.join(self._issue_dir(issue), "claims", subtask + ".json")
+            path = self._claim_path(issue, subtask)
             with self._locked(path + ".lock"):
-                raw = self._read(path)
-                current = None
-                if raw is not None:
-                    try:
-                        current = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError) as exc:
-                        raise IntegrityError("claim %s/%s is not valid JSON" % (issue, subtask)) from exc
-                new_value, result = decide(current)
+                new_value, result = decide(self._read(path))
                 if new_value is None:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(path)
                 elif new_value is not UNCHANGED:
-                    self._write_atomic(path, (json.dumps(new_value, sort_keys=True) + "\n").encode("utf-8"))
+                    self._write_atomic(path, new_value)
                 return result
+
+    def _read_claim(self, issue: str, subtask: str) -> Optional[bytes]:
+        with self._io():
+            # Claims are replaced atomically, so an unlocked read is consistent.
+            return self._read(self._claim_path(issue, subtask))
 
     def _append_event(self, issue: str, line: bytes) -> None:
         with self._io():
@@ -629,27 +780,39 @@ def _slug(text: str) -> str:
 
 
 def locate(cwd: str) -> Location:
-    """Identify the repository and worktree that ``cwd`` belongs to."""
+    """Identify the repository and worktree that ``cwd`` belongs to. Never writes.
+
+    Pinned anchors win. Before the first write, the repository key comes from the
+    ``origin`` URL (else the shared git directory) and the worktree has no key.
+    """
     cwd = os.path.abspath(cwd)
     toplevel = _git(cwd, "rev-parse", "--show-toplevel")
     if toplevel is None:
         worktree = os.path.realpath(cwd)
         identity = "path:" + worktree
-        name = os.path.basename(worktree)
+        repo_key = "%s-%s" % (_slug(os.path.basename(worktree)), sha256_hex(identity.encode("utf-8"))[:12])
+        return Location(repo_key, identity, sha256_hex(worktree.encode("utf-8"))[:16], worktree)
+
+    worktree = os.path.realpath(toplevel)
+    git_dir = _git(cwd, "rev-parse", "--absolute-git-dir")
+    common = _git(cwd, "rev-parse", "--git-common-dir")
+    if git_dir is None or common is None:
+        raise StoreUnavailable("cannot find the git directory for %s" % cwd)
+    git_dir = os.path.realpath(git_dir)
+    common = os.path.realpath(os.path.join(cwd, common))
+    repo_anchor = os.path.join(common, REPO_ANCHOR)
+    worktree_anchor = os.path.join(git_dir, WORKTREE_ANCHOR)
+
+    remote = _git(cwd, "config", "--get", "remote.origin.url")
+    if remote:
+        identity = normalize_remote(remote)
+        name = identity.rstrip("/").rsplit("/", 1)[-1]
     else:
-        worktree = os.path.realpath(toplevel)
-        remote = _git(cwd, "config", "--get", "remote.origin.url")
-        common = _git(cwd, "rev-parse", "--git-common-dir") or os.path.join(worktree, ".git")
-        common = os.path.realpath(os.path.join(cwd, common))
-        if remote:
-            identity = normalize_remote(remote)
-            name = identity.rstrip("/").rsplit("/", 1)[-1]
-        else:
-            identity = "path:" + common
-            name = os.path.basename(os.path.dirname(common)) if os.path.basename(common) == ".git" else os.path.basename(common)
-    repo_key = "%s-%s" % (_slug(name), sha256_hex(identity.encode("utf-8"))[:12])
-    worktree_key = sha256_hex(worktree.encode("utf-8"))[:16]
-    return Location(repo_key, identity, worktree_key, worktree)
+        identity = "path:" + common
+        name = os.path.basename(os.path.dirname(common)) if os.path.basename(common) == ".git" else os.path.basename(common)
+    repo_key = _read_anchor(repo_anchor) or "%s-%s" % (_slug(name), sha256_hex(identity.encode("utf-8"))[:12])
+    worktree_key = _read_anchor(worktree_anchor)
+    return Location(repo_key, identity, worktree_key, worktree, repo_anchor, worktree_anchor)
 
 
 def default_root() -> str:
@@ -666,11 +829,19 @@ def parse_spec(spec: Optional[str]) -> tuple:
     """Return (scheme, target) for a TENX_STORE value."""
     if not spec:
         return "file", default_root()
-    if "://" in spec:
+    match = re.match(r"([A-Za-z][A-Za-z0-9+.-]+):", spec)  # 2+ chars: not a drive letter
+    if match:
+        scheme = match.group(1).lower()
+        if scheme != "file":
+            return scheme, spec
         parsed = urllib.parse.urlparse(spec)
-        if parsed.scheme == "file":
-            return "file", urllib.parse.unquote(parsed.path)
-        return parsed.scheme, spec
+        path = urllib.parse.unquote(parsed.path)
+        if parsed.netloc not in ("", "localhost") or not os.path.isabs(path):
+            raise StoreUnavailable(
+                "TENX_STORE file URL must name an absolute local path, as file:///abs/path "
+                "(got %r)" % spec
+            )
+        return "file", path
     path = os.path.expanduser(spec)
     if not os.path.isabs(path):
         raise StoreUnavailable("TENX_STORE must be an absolute path or a URL (got %r)" % spec)
@@ -705,24 +876,26 @@ def import_legacy(store: Backend, source: str, force: bool = False) -> dict:
     """Copy records from an old ``.tenx/`` directory into the store, byte for byte.
 
     Identical records are skipped, so re-running is safe. A record whose stored
-    bytes differ is a conflict and is left alone unless ``force``. The source is
-    never modified. ``.tenx/current`` sets this worktree's current issue when it
-    has none (or when forced).
+    bytes differ is a conflict and is left alone unless ``force``. Records are
+    never deleted from the source. ``.tenx/current`` sets this worktree's current
+    issue when it has none (or when forced). A clean import (no conflicts) writes
+    ``IMPORTED_MARKER`` into the source, so the gate and the router stop asking
+    for an import.
     """
     if not os.path.isdir(source):
         raise StoreError("no legacy records directory at %s" % source)
     report: dict = {"imported": [], "unchanged": [], "conflicts": [], "ignored": [], "current": None}
     for entry in sorted(os.listdir(source)):
         path = os.path.join(source, entry)
-        if entry == "current" and os.path.isfile(path):
+        if entry in ("current", IMPORTED_MARKER) and os.path.isfile(path):
             continue
-        if not (os.path.isdir(path) and ID_RE.match(entry)):
+        if not (os.path.isdir(path) and ID_RE.fullmatch(entry)):
             report["ignored"].append(entry)
             continue
         for name in sorted(os.listdir(path)):
             file_path = os.path.join(path, name)
             label = "%s/%s" % (entry, name)
-            if not (os.path.isfile(file_path) and ID_RE.match(name)):
+            if not (os.path.isfile(file_path) and ID_RE.fullmatch(name)):
                 report["ignored"].append(label)
                 continue
             with open(file_path, "rb") as handle:
@@ -739,7 +912,7 @@ def import_legacy(store: Backend, source: str, force: bool = False) -> dict:
     if os.path.isfile(pointer):
         with open(pointer, encoding="utf-8", errors="replace") as handle:
             wanted = handle.read().strip()
-        if ID_RE.match(wanted):
+        if ID_RE.fullmatch(wanted):
             existing = store.get_current()
             if existing is None or existing == wanted or force:
                 store.set_current(wanted)
@@ -748,7 +921,23 @@ def import_legacy(store: Backend, source: str, force: bool = False) -> dict:
                 report["conflicts"].append("current (store has %r, .tenx has %r)" % (existing, wanted))
         else:
             report["ignored"].append("current")
+    if not report["conflicts"]:
+        marker = os.path.join(source, IMPORTED_MARKER)
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write(
+                "Imported into the TenX record store (%s) at %s. The store, not this "
+                "directory, holds the records now.\n" % (store.describe(), iso(time.time()))
+            )
+        report["marked"] = marker
     return report
+
+
+def legacy_records_pending(worktree_path: str) -> Optional[str]:
+    """The worktree's old ``.tenx/`` directory if it has not been imported, else None."""
+    legacy = os.path.join(worktree_path, ".tenx")
+    if os.path.isdir(legacy) and not os.path.exists(os.path.join(legacy, IMPORTED_MARKER)):
+        return legacy
+    return None
 
 
 # -- CLI --------------------------------------------------------------------
@@ -757,8 +946,11 @@ def import_legacy(store: Backend, source: str, force: bool = False) -> dict:
 def _read_input(path: Optional[str]) -> bytes:
     if path is None or path == "-":
         return sys.stdin.buffer.read()
-    with open(path, "rb") as handle:
-        return handle.read()
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise UsageError("cannot read --file %s: %s" % (path, exc)) from exc
 
 
 def _print_json(value: Any) -> None:
@@ -841,7 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import", help="copy records from an old .tenx/ directory")
     p.add_argument("source", nargs="?", help="default: .tenx at the worktree root")
-    p.add_argument("--force", action="store_true", help="overwrite differing records and the current issue")
+    p.add_argument("--force", action="store_true", help="overwrite differing records and the current issue; only on the user's instruction")
     return parser
 
 
@@ -938,8 +1130,8 @@ def run_cli(args: argparse.Namespace) -> int:
         _print_json(report)
         if report["conflicts"]:
             sys.stderr.write(
-                "tenx-store: %d conflict(s) left unchanged; rerun with --force to overwrite\n"
-                % len(report["conflicts"])
+                "tenx-store: %d conflict(s) left unchanged. Stop and ask the user: --force "
+                "overwrites stored records and the current issue.\n" % len(report["conflicts"])
             )
             return 1
     return 0
@@ -960,7 +1152,7 @@ def main(argv: Optional[list] = None) -> int:
     except StoreError as exc:
         sys.stderr.write("tenx-store: %s\n" % exc)
         return 3
-    except OSError as exc:  # e.g. an unreadable --file
+    except OSError as exc:  # any other I/O failure: the store is not usable
         sys.stderr.write("tenx-store: %s\n" % exc)
         return 3
 

@@ -289,13 +289,18 @@ def test_unrelated_tool_calls_are_untouched() -> None:
 
 
 def test_reading_this_plugins_own_phase_file_is_gated() -> None:
-    """Reading our own SKILL.md must not bypass the Skill-tool gate."""
-    own_skill = Path(__file__).parents[1] / "skills/implement/SKILL.md"
+    """Reading any of our own gated SKILL.md files must not bypass the Skill-tool gate.
+
+    The gate recognises these files by their marker text, so this also fails if
+    a phase file stops mentioning it.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "repo"
         init_repo(root)
-        assert gate(root, "Read", {"file_path": str(own_skill)}).returncode == 2
-        assert gate(root, "Bash", {"command": f"cat {own_skill}"}).returncode == 2
+        for phase in ("investigate", "slice", "implement"):
+            own_skill = Path(__file__).parents[1] / f"skills/{phase}/SKILL.md"
+            assert gate(root, "Read", {"file_path": str(own_skill)}).returncode == 2, phase
+            assert gate(root, "Bash", {"command": f"cat {own_skill}"}).returncode == 2, phase
 
 
 def test_a_phase_file_outside_this_plugin_is_not_policed() -> None:
@@ -360,7 +365,7 @@ def test_tampered_record_fails_closed() -> None:
 
         result = enter(root, "implement")
         assert result.returncode == 2, f"expected deny, got {result.returncode}"
-        assert "SHA-256" in result.stderr, result.stderr
+        assert "does not match its stored SHA-256" in result.stderr, result.stderr
         assert ship(root).returncode == 2
 
 
@@ -389,6 +394,39 @@ def test_records_are_shared_across_worktrees() -> None:
         assert enter(root, "implement").returncode == 0
 
 
+def test_ship_gate_survives_remote_changes_and_worktree_moves() -> None:
+    """Renaming or re-pointing origin, or moving the worktree, must not switch the gate off."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "repo"
+        init_repo(root)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit",
+             "--quiet", "--allow-empty", "-m", "init"],
+            cwd=root, check=True,
+        )
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:org/repo.git"], cwd=root, check=True)
+        worktree = Path(tmp) / "wt"
+        subprocess.run(["git", "worktree", "add", "--quiet", "-b", "side", str(worktree)], cwd=root, check=True)
+        Issue(worktree, "BRAND-NEW").put("understand.md", "unapproved\n")
+        set_current(worktree, "BRAND-NEW")
+        assert ship(worktree).returncode == 2
+
+        changes = [
+            ["git", "remote", "rename", "origin", "upstream"],
+            ["git", "remote", "add", "origin", "git@github.com:someone/fork.git"],
+            ["git", "remote", "set-url", "origin", "https://example.com/elsewhere.git"],
+        ]
+        for change in changes:
+            subprocess.run(change, cwd=root, check=True)
+            result = ship(worktree)
+            assert result.returncode == 2, f"{change}: expected deny, got {result.returncode}"
+            assert enter(worktree, "investigate").returncode == 2
+
+        moved = Path(tmp) / "moved"
+        subprocess.run(["git", "worktree", "move", str(worktree), str(moved)], cwd=root, check=True)
+        assert ship(moved).returncode == 2
+
+
 def test_unimported_legacy_records_are_flagged() -> None:
     """Old .tenx/ files grant nothing until imported, and shipping is gated."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +441,18 @@ def test_unimported_legacy_records_are_flagged() -> None:
         result = ship(root)
         assert result.returncode == 2
         assert "tenx-store import" in result.stderr, result.stderr
+
+        # After a clean import the store decides, and the hint is gone.
+        imported = subprocess.run(
+            ["bash", str(Path(__file__).parents[1] / "bin/tenx-store"), "--store",
+             str(store_path(root)), "import"],
+            cwd=str(root), capture_output=True, text=True,
+        )
+        assert imported.returncode == 0, imported.stderr
+        result = enter(root, "investigate")
+        assert result.returncode == 2
+        assert "tenx-store import" not in result.stderr, result.stderr
+        assert "understand.approval.md" in result.stderr, result.stderr
 
 
 def test_malformed_payload_fails_closed() -> None:
@@ -430,6 +480,7 @@ def main() -> int:
         test_unreachable_store_fails_closed,
         test_tampered_record_fails_closed,
         test_records_are_shared_across_worktrees,
+        test_ship_gate_survives_remote_changes_and_worktree_moves,
         test_unimported_legacy_records_are_flagged,
         test_malformed_payload_fails_closed,
     ]

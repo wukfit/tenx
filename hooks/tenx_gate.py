@@ -166,8 +166,8 @@ def missing_for(store, issue: str, required: list[str]) -> list[str]:
 
 def legacy_hint(store) -> str:
     """Point at an old .tenx/ directory that has not been imported yet."""
-    legacy = os.path.join(store.location.worktree_path, ".tenx")
-    if os.path.isdir(legacy):
+    legacy = load_store_module().legacy_records_pending(store.location.worktree_path)
+    if legacy:
         return (
             " Old-style records exist at %s; they count only once imported with "
             "`tenx-store import`." % legacy

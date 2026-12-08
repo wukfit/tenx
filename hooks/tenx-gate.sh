@@ -10,7 +10,7 @@ gate="$here/tenx_gate.py"
 payload="$(cat)"
 
 fail_closed() {
-  printf 'TenX gate: %s. Refusing to allow an unverified phase entry. A denial is an instruction to run the owning phase, NEVER to create the missing file yourself.\n' "$1" >&2
+  printf 'TenX gate: %s. Refusing to allow an unverified phase entry. A denial is an instruction to run the owning phase, NEVER to create or store the missing record yourself.\n' "$1" >&2
   exit 2
 }
 

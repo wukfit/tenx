@@ -3,7 +3,7 @@
 Evidence-gated software delivery from stakeholder alignment through reviewed pull request.
 
 TenX is a Claude Code plugin (also usable from the Codex plugin manifest). It splits delivery
-into four phases and refuses to let an agent skip one. Each phase writes a record file, and each
+into four phases and refuses to let an agent skip one. Each phase stores a record, and each
 gate checks that record's digest against a persisted approval or an independent review. Intent,
 confidence and a detailed prompt never count as approval.
 
@@ -70,7 +70,9 @@ The store keeps each record's exact bytes with its SHA-256, the current issue, d
 subtask claims and an event log. Records are keyed by repository (its `origin` URL, or its git
 directory when it has no remote), so every worktree and clone of a repository shares them and
 deleting a worktree loses nothing. The current issue is kept per worktree, so parallel sessions
-never switch each other's issue.
+never switch each other's issue. On first write, both keys are pinned in small files inside the
+git directory (`tenx-store-repo-key`, `tenx-store-worktree-key`), so renaming a remote, moving a
+worktree or renaming the checkout keeps them.
 
 ```bash
 bin/tenx-store set-current PROJ-123
@@ -94,7 +96,9 @@ settings so the hook and the skills see the same store. Only the file-system bac
 today; `store/tenx_store.py` defines the backend interface a database backend would implement.
 
 Repositories with records in the old `.tenx/<issue-id>/` layout import them once, byte for byte,
-so existing approvals stay valid:
+so existing approvals stay valid. A clean import writes `.tenx/IMPORTED`, after which the gate
+and the router stop asking for it. A conflict changes nothing; `--force` overwrites stored
+records and is for the user to choose:
 
 ```bash
 bin/tenx-store import

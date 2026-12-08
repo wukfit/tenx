@@ -12,6 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +44,18 @@ def commit(root: Path) -> None:
          "--allow-empty", "-m", "init"],
         cwd=root, check=True,
     )
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def expect(error: type, call) -> Exception:
+    try:
+        call()
+    except error as exc:
+        return exc
+    raise AssertionError("expected %s" % error.__name__)
 
 
 def cli(store: Path, cwd: Path, *args: str, stdin: bytes = b"") -> subprocess.CompletedProcess:
@@ -109,18 +123,31 @@ def test_tampered_record_fails_integrity_check() -> None:
         assert cli(Path(tmp) / "store", repo, "digest", "I-1", "understand.md").returncode == 3
 
 
+def test_storing_the_same_bytes_repairs_a_corrupt_copy() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp) / "repo")
+        store = tenx_store.open_store(str(repo), str(Path(tmp) / "store"))
+        digest = store.put_record("I-1", "understand.md", b"original\n")
+        (Path(store.repo_dir) / "issues/I-1/objects" / digest).write_bytes(b"edited\n")
+        expect(tenx_store.IntegrityError, lambda: store.get_record("I-1", "understand.md"))
+        assert store.put_record("I-1", "understand.md", b"original\n") == digest
+        assert store.get_record("I-1", "understand.md").data == b"original\n"
+
+
 def test_names_must_be_bare_identifiers() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         repo = init_repo(Path(tmp) / "repo")
         store = tenx_store.open_store(str(repo), str(Path(tmp) / "store"))
         for issue, name in (("../x", "a.md"), ("I-1", "../a.md"), ("I-1", "a/b.md"), ("", "a.md"),
-                            (".hidden", "a.md"), ("I-1", "")):
+                            (".hidden", "a.md"), ("I-1", ""), ("I-2\n", "a.md"), ("I-1", "a.md\n")):
             try:
                 store.put_record(issue, name, b"x")
             except tenx_store.InvalidName:
                 continue
             raise AssertionError("accepted %r/%r" % (issue, name))
-        for bad in ("../I-1", "a/b", ""):
+        expect(tenx_store.InvalidName, lambda: store.append_event("I-1", "tick\n"))
+        expect(tenx_store.InvalidName, lambda: store.claim("I-1", "S-1\n", "a", 60))
+        for bad in ("../I-1", "a/b", "", "I-1\n"):
             try:
                 store.set_current(bad)
             except tenx_store.InvalidName:
@@ -153,11 +180,13 @@ def test_records_survive_worktree_deletion_and_current_is_per_worktree() -> None
         in_wt = tenx_store.open_store(str(wt), str(root / "store"))
         in_main = tenx_store.open_store(str(main), str(root / "store"))
         assert in_wt.location.repo_key == in_main.location.repo_key
-        assert in_wt.location.worktree_key != in_main.location.worktree_key
+        assert in_wt.location.worktree_key is None  # unpinned until the first write
 
         digest = in_wt.put_record("I-1", "understand.md", b"made in a worktree\n")
         in_wt.set_current("I-1")
         assert in_main.get_current() is None  # another worktree's pointer is its own
+        in_main.set_current("I-1")
+        assert in_wt.location.worktree_key != in_main.location.worktree_key
 
         subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=main, check=True)
         assert in_main.record_digest("I-1", "understand.md") == digest
@@ -175,6 +204,66 @@ def test_clones_with_the_same_origin_share_records() -> None:
         store_b = tenx_store.open_store(str(b), str(root / "store"))
         assert store_a.location.repo_key == store_b.location.repo_key
         assert store_a.location.repo_identity == "git:github.com/org/repo"
+
+
+def test_keys_survive_remote_changes_and_worktree_moves() -> None:
+    """Pinned keys keep records and the current issue across remote and path changes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = init_repo(root / "main")
+        commit(main)
+        git(main, "remote", "add", "origin", "git@github.com:org/repo.git")
+        wt = root / "wt"
+        git(main, "worktree", "add", "--quiet", "-b", "side", str(wt))
+        store_root = str(root / "store")
+        first = tenx_store.open_store(str(wt), store_root)
+        first.put_record("I-1", "understand.md", b"r1\n")
+        first.set_current("I-1")
+        pinned = (first.location.repo_key, first.location.worktree_key)
+
+        def keys(cwd: Path) -> tuple:
+            store = tenx_store.open_store(str(cwd), store_root)
+            assert store.get_current() == "I-1", cwd
+            assert store.record_digest("I-1", "understand.md") is not None
+            return store.location.repo_key, store.location.worktree_key
+
+        git(main, "remote", "rename", "origin", "upstream")
+        assert keys(wt) == pinned
+        git(main, "remote", "add", "origin", "git@github.com:someone/fork.git")
+        assert keys(wt) == pinned
+        git(main, "remote", "set-url", "origin", "https://example.com/other.git")
+        assert keys(wt) == pinned
+        moved = root / "moved"
+        git(main, "worktree", "move", str(wt), str(moved))
+        assert keys(moved) == pinned
+        renamed = root / "renamed-main"
+        (root / "main").rename(renamed)
+        git(renamed, "worktree", "repair", str(moved))
+        assert keys(moved) == pinned
+
+        # A worktree removed and re-added under the same name starts with no issue.
+        git(renamed, "worktree", "remove", "--force", str(moved))
+        git(renamed, "worktree", "add", "--quiet", "-b", "again", str(moved))
+        fresh = tenx_store.open_store(str(moved), store_root)
+        assert fresh.get_current() is None
+        assert fresh.location.repo_key == pinned[0]
+
+
+def test_reads_never_write() -> None:
+    """Reading, including claim show, creates nothing in the store or the git dir."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp) / "repo")
+        store_root = Path(tmp) / "store"
+        store = tenx_store.open_store(str(repo), str(store_root))
+        assert store.get_current() is None
+        assert store.get_record("I-1", "a.md") is None
+        assert store.get_claim("I-1", "S-1") is None
+        assert store.read_events("I-1") == []
+        assert store.get_driver_state("I-1") is None
+        assert cli(store_root, repo, "claim", "show", "I-1", "S-1").returncode == 1
+        assert not store_root.exists()
+        assert not (repo / ".git" / tenx_store.REPO_ANCHOR).exists()
+        assert not (repo / ".git" / tenx_store.WORKTREE_ANCHOR).exists()
 
 
 def test_corrupt_current_pointer_is_an_integrity_error() -> None:
@@ -207,8 +296,12 @@ def test_unusable_store_locations_are_unavailable() -> None:
             raise AssertionError("opened %r" % spec)
         assert cli(not_a_dir, repo, "current").returncode == 3
 
-        url = tenx_store.open_store(str(repo), "file://" + str(Path(tmp) / "via-url"))
-        assert isinstance(url, tenx_store.FileBackend) and url.root == str(Path(tmp) / "via-url")
+        target = str(Path(tmp) / "via-url")
+        for spec in ("file://" + target, "file:" + target, "file://localhost" + target):
+            url = tenx_store.open_store(str(repo), spec)
+            assert isinstance(url, tenx_store.FileBackend) and url.root == target, spec
+        for spec in ("file://relative/x", "file://otherhost/abs", "file:relative"):
+            expect(tenx_store.StoreUnavailable, lambda: tenx_store.open_store(str(repo), spec))
 
 
 def test_env_var_selects_the_store() -> None:
@@ -234,6 +327,8 @@ def test_driver_state_round_trip() -> None:
         store.put_driver_state("EPIC-1", state)
         assert store.get_driver_state("EPIC-1") == state
 
+        missing = cli(Path(tmp) / "store", repo, "put", "EPIC-1", "a.md", "--file", str(Path(tmp) / "nope"))
+        assert missing.returncode == 2, missing.stderr
         bad = cli(Path(tmp) / "store", repo, "state", "put", "EPIC-1", stdin=b"[1, 2]")
         assert bad.returncode == 2
         ok = cli(Path(tmp) / "store", repo, "state", "put", "EPIC-1", stdin=b'{"paused": true}')
@@ -289,6 +384,75 @@ def test_claim_lease_expiry_and_release() -> None:
 
         store.claim("EPIC-1", "S-2", "driver-a", 60)
         assert store.release("EPIC-1", "S-2", "operator", force=True) is True
+
+
+def test_bad_leases_are_rejected() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp) / "repo")
+        store_root = Path(tmp) / "store"
+        store = tenx_store.open_store(str(repo), str(store_root))
+        for lease in (float("nan"), float("inf"), 1e300, 0, -5, tenx_store.MAX_LEASE_SECONDS + 1):
+            expect(tenx_store.UsageError, lambda: store.claim("E-1", "S-1", "a", lease))
+        for lease in ("nan", "inf", "1e300", "0"):
+            result = cli(store_root, repo, "claim", "acquire", "E-1", "S-1", "--owner", "a", "--lease", lease)
+            assert result.returncode == 2, (lease, result.stderr)
+            assert b"Traceback" not in result.stderr
+        assert store.get_claim("E-1", "S-1") is None
+        assert store.claim("E-1", "S-1", "a", tenx_store.MAX_LEASE_SECONDS).owner == "a"
+
+
+def test_corrupt_claims_fail_closed_and_force_release() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp) / "repo")
+        store_root = Path(tmp) / "store"
+        store = tenx_store.open_store(str(repo), str(store_root))
+        store.claim("E-1", "S-1", "a", 60)
+        claim_file = Path(store.repo_dir) / "issues/E-1/claims/S-1.json"
+        for corrupt in (b"{not json", b'{"owner": "a"}', b'{"issue": "E-1", "subtask": "S-1", '
+                        b'"owner": "a", "claimed_at": 1, "expires_at": Infinity}'):
+            claim_file.write_bytes(corrupt)
+            expect(tenx_store.IntegrityError, lambda: store.claim("E-1", "S-1", "b", 60))
+            expect(tenx_store.IntegrityError, lambda: store.release("E-1", "S-1", "b"))
+            assert cli(store_root, repo, "claim", "show", "E-1", "S-1").returncode == 3
+            forced = cli(store_root, repo, "claim", "release", "E-1", "S-1", "--owner", "op", "--force")
+            assert forced.returncode == 0, forced.stderr
+            assert store.get_claim("E-1", "S-1") is None
+
+
+def test_claim_lock_serialises_concurrent_deciders() -> None:
+    """With a slow decision inside the lock, only one of many racers can win.
+
+    Without the lock every racer would read "unclaimed" during the sleep and
+    all of them would win. Each thread opens its own store, so each holds its
+    own lock file handle, as separate processes would.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp) / "repo")
+        store_root = str(Path(tmp) / "store")
+        tenx_store.open_store(str(repo), store_root).put_record("E-1", "seed.md", b"x")
+
+        def slow_clock() -> float:
+            time.sleep(0.05)
+            return time.time()
+
+        barrier = threading.Barrier(8)
+        winners: list = []
+
+        def race(n: int) -> None:
+            store = tenx_store.open_store(str(repo), store_root, clock=slow_clock)
+            barrier.wait()
+            try:
+                store.claim("E-1", "S-1", "racer-%d" % n, 300)
+                winners.append(n)
+            except tenx_store.ClaimHeld:
+                pass
+
+        threads = [threading.Thread(target=race, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(winners) == 1, winners
 
 
 def test_claims_are_atomic_across_processes() -> None:
@@ -387,6 +551,8 @@ def test_import_copies_legacy_records_byte_for_byte() -> None:
         assert store.get_record("I-1", "understand.md").data == record
         assert store.get_current() == "I-1"
         assert (legacy / "I-1" / "understand.md").read_bytes() == record  # source untouched
+        assert (legacy / "IMPORTED").is_file() and Path(report["marked"]).resolve() == (legacy / "IMPORTED").resolve()
+        assert tenx_store.legacy_records_pending(store.location.worktree_path) is None
 
         # Re-running is a no-op.
         again = json.loads(cli(Path(tmp) / "store", repo, "import").stdout)
@@ -394,8 +560,11 @@ def test_import_copies_legacy_records_byte_for_byte() -> None:
 
         # A differing record is a conflict unless forced.
         (legacy / "I-1" / "understand.md").write_bytes(b"changed\n")
+        (legacy / "IMPORTED").unlink()
         conflict = cli(Path(tmp) / "store", repo, "import")
         assert conflict.returncode == 1
+        assert b"ask the user" in conflict.stderr
+        assert not (legacy / "IMPORTED").exists()  # a conflicted import is not marked
         assert store.get_record("I-1", "understand.md").data == record
         forced = cli(Path(tmp) / "store", repo, "import", "--force")
         assert forced.returncode == 0

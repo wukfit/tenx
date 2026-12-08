@@ -9,7 +9,7 @@ Read the [shared controls](${CLAUDE_PLUGIN_ROOT}/references/controls.md) complet
 
 Execute these steps in order and show each result in your response before selecting a phase:
 
-1. If an old `.tenx/` directory exists at the repository root, run `tenx-store import` and show its report. Then determine `<issue-id>` per shared controls, run `tenx-store set-current <issue-id>`, and show the output of `tenx-store current`. Every Gate verifies only the issue this names, so a stale current issue routes the whole issue wrongly.
+1. If an old `.tenx/` directory exists at the repository root without a `.tenx/IMPORTED` file, run `tenx-store import` and show its report. A conflict is a hard stop: ask the user, and never pass `--force` on your own. Then determine `<issue-id>` per shared controls, run `tenx-store set-current <issue-id>`, and show the output of `tenx-store current`. Every Gate verifies only the issue this names, so a stale current issue routes the whole issue wrongly.
 2. Run `tenx-store list <issue-id>` and show the output (or the error). Each line is a record name, its verified SHA-256 and its size.
 3. For each record present: take its digest from step 2 and quote its sibling approval record (`tenx-store get <issue-id> <record>.approval.md`) or review `PASS` verbatim.
 4. Select the earliest phase below whose entry evidence is missing. State the selected phase, the files checked, the digest results and the quoted approvals. A phase selection without the step 2 output shown is invalid.
