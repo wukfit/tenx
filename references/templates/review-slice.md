@@ -2,7 +2,7 @@
 
 - Reviewer: <fresh-context sub-agent identity / run>
 - Reviewer model and effort: <exact model id and effort level, or `unreported — <harness> does not expose it`>
-- Reviewed record SHA-256: <digest of slice.md as reviewed>
+- Reviewed record SHA-256: <digest of slice.md as reviewed, from `tenx-store digest`>
 - Inputs provided: <source manifest as paths with line ranges, approved records, consulted-source manifest>
 - Sources needed but not in the manifest: <what could not be seen and why it matters, or `None`>
 
@@ -19,4 +19,4 @@ Replace the line above with exactly one of `Verdict: PASS` or `Verdict: FAIL`, f
 exact digest above. The gate reads that line verbatim; leaving the placeholder, or naming
 both outcomes on one line, is not a pass.
 
-Persisted verbatim from the reviewer's output. The record's author never writes or edits this file.
+Stored verbatim from the reviewer's output with `tenx-store put <issue-id> review-slice-r<N>.md`. The record's author never writes or edits this record.

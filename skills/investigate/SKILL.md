@@ -5,7 +5,7 @@ description: Prove the smallest safe implementation path for an exact approved T
 
 # Investigate
 
-Read the [shared controls](${CLAUDE_PLUGIN_ROOT}/references/controls.md) completely before acting, unless you have already read them in full in this session — they do not change mid-session. An unreadable linked file is a hard stop: report it and stop. Require the exact approved Understand record: verify `.tenx/<issue-id>/understand.md` against `understand.approval.md` per shared controls and quote the approval verbatim in your phase-entry statement; missing, mismatched or unquotable returns to Understand. Request detail is never a record; "approved alignment from the incident context/request/prompt" is always an error.
+Read the [shared controls](${CLAUDE_PLUGIN_ROOT}/references/controls.md) completely before acting, unless you have already read them in full in this session — they do not change mid-session. An unreadable linked file is a hard stop: report it and stop. Require the exact approved Understand record: verify the stored `understand.md` against `understand.approval.md` with `tenx-store` per shared controls and quote the approval verbatim in your phase-entry statement; missing, mismatched or unquotable returns to Understand. Request detail is never a record; "approved alignment from the incident context/request/prompt" is always an error.
 
 ## Goal — CRITICAL
 
@@ -22,7 +22,7 @@ Prove the smallest safe implementation path satisfying the approved alignment.
 7. Map every criterion and invariant to its seam, callers, persistence/contract impact and named test or command.
 8. Record facts separately from inferences, review/conflict/rollout risks, safe intermediate states and the minimum path.
 9. Independently review for missing behaviors, callers, invariants, history, unsafe states, unsupported assumptions and simpler safe seams, following the [review protocol](${CLAUDE_PLUGIN_ROOT}/references/review-protocol.md).
-10. Persist the investigation record from its template as `.tenx/<issue-id>/investigate.md` and show its path and digest. The Gate passes on the independent `PASS` — the reviewer's verbatim output persisted from the review template as `review-investigate-r<N>.md`, embedding the reviewed record's digest — without user approval; present the record and stop only on user request, a hard stop, or an unresolved material unknown.
+10. Persist the investigation record from its template with `tenx-store put <issue-id> investigate.md --file <draft>` and show its name and digest. The Gate passes on the independent `PASS` — the reviewer's verbatim output persisted from the review template with `tenx-store put` as `review-investigate-r<N>.md`, embedding the reviewed record's digest — without user approval; present the record and stop only on user request, a hard stop, or an unresolved material unknown.
 
 ## Evidence
 

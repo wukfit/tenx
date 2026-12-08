@@ -1,7 +1,7 @@
 # Investigate — <issue-id> (r<N>)
 
 ## Approved alignment reference
-<understand.md revision + digest>
+<understand.md revision + digest from `tenx-store list`>
 
 ## Unmet criteria reconfirmed on current base
 
